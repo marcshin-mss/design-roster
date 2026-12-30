@@ -655,7 +655,7 @@ def runway_from_jira():
     try:
         now = datetime.datetime.utcnow() + datetime.timedelta(hours=9)
         cq = (now.month - 1) // 3 + 1
-        qs = [(now.year, cq), (now.year - 1, 4) if cq == 1 else (now.year, cq - 1)]
+        qs = [(now.year, cq), (now.year - 1, 4) if cq == 1 else (now.year, cq - 1), (now.year + 1, 1) if cq == 4 else (now.year, cq + 1)]   # + 다음 분기 플래닝 보드(Marc 12-30 「1Q 런웨이」)
         by, plan, boards = {}, {}, {}
         for (y, n) in sorted(qs):
             lab, base = "%d-Q%d" % (y, n), "runway-%d_q%d_플래닝" % (y, n)
@@ -1502,6 +1502,7 @@ def main():
 
         _cq = _qst(_nk)
         _pq = _qst(_cq - datetime.timedelta(days=1))
+        _nq = _qnx(_cq)   # 다음 분기 — 그 분기 Runway 플래닝 보드가 있으면 미리 싣는다(cur 0 · nx 1, Marc 2026-12-30)
 
         def _ty(k):
             return str(F(meta.get(k, {}), "issuetype", "name") or "")
@@ -1514,6 +1515,12 @@ def main():
             _rwas = _rwd.get("asof", "")
         except Exception as _e:
             print("runway 스냅샷 읽기 건너뜀:", type(_e).__name__)
+        try:   # 분기별 팀장 배정판은 따로 봉인(leadq.enc, Marc 12-30) — {"27 1Q": {asof, items}}
+            _lqx = load_sealed("leadq") or {}
+            if isinstance(_lqx, dict) and _lqx:
+                _rwd["leadq"] = dict(_rwd.get("leadq") or {}, **_lqx)
+        except Exception as _e:
+            print("leadq 읽기 건너뜀:", type(_e).__name__)
         _rwby = _rwd.get("by") or {}
 
         def _rw_rows(qd):
@@ -1538,20 +1545,24 @@ def main():
             return out
 
         _rwq = {_pq: _rw_rows(_pq), _cq: _rw_rows(_cq)}
+        if _qrw(_nq) in _rwby:
+            _rwq[_nq] = _rw_rows(_nq)
         # 팀장 배정판(열무) 임시 정보 — Marc 10-15: 지라와 겹치면 지라가 맞다. 이번 분기에만 쓴다.
         #   {키: {t: 팀, o: [임시 담당], sz: 사이즈, nn: 디자인 불필요, add: Runway 디자인 디펜던시 밖에서 팀장이 추가}}
         #   bs: {담당: 보드 상태 대기|진행|f/up|완료|보류} — Core UX 보드(10-19)처럼 사람별 상태를 적은 판만. 티켓 없을 때 화면 상태로 쓴다.
         _lead = ((_rwd.get("lead") or {}).get("items")) or {}
         _ldas = (_rwd.get("lead") or {}).get("asof", "")
+        _leadq = {q: (v.get("items") or {}) for q, v in ((_rwd.get("leadq") or {}).items()) if isinstance(v, dict)}   # 분기별 팀장 배정판(Marc 12-30) — 그 분기 라벨로 바로 쓴다
+        _leadall = set(_lead) | {k for v in _leadq.values() for k in v}
         try:
-            _allk = sorted(({k for v in _rwq.values() for k in v} | set(_lead)) - set(meta))
+            _allk = sorted(({k for v in _rwq.values() for k in v} | _leadall) - set(meta))
             for i in range(0, len(_allk), 45):
                 for n in jql("key in (%s)" % ",".join(_allk[i:i + 45]), FLD):
                     meta[n["key"]] = n
                     p = F(n, "parent", "key")
                     if p:
                         parent[n["key"]] = p
-            _np = sorted(({parent.get(k) for v in _rwq.values() for k in v} | {parent.get(k) for k in _lead}) - {None} - set(meta))
+            _np = sorted(({parent.get(k) for v in _rwq.values() for k in v} | {parent.get(k) for k in _leadall}) - {None} - set(meta))
             for i in range(0, len(_np), 45):
                 for n in jql("key in (%s)" % ",".join(_np[i:i + 45]), FLD):
                     meta[n["key"]] = n
@@ -1632,8 +1643,10 @@ def main():
                 _add += 1
             # 팀장 배정판 반영(이번 분기): 디자인 불필요 + 디자인 티켓 없음 → 뺀다 / 팀장이 추가한 건 → 싣는다
             _ld = {}
-            if cur and _lead and (not _ldas or str(qs)[:10] <= str(_ldas)[:10] < str(qe)[:10]):   # 팀장 배정판은 그 분기에 만든 것만(다음 분기로 넘어가지 않게)
-                for _k, _v in _lead.items():
+            _lq = _leadq.get(_qlab(q0))
+            _lsrc = _lq if _lq else (_lead if (cur and _lead and (not _ldas or str(qs)[:10] <= str(_ldas)[:10] < str(qe)[:10])) else {})   # 분기별 판(leadq)이 있으면 그것 · 없으면 예전처럼 그 분기에 만든 판만
+            if _lsrc:
+                for _k, _v in _lsrc.items():
                     if _v.get("nn") and _k in _pj and _k not in _pjt:
                         _pj.pop(_k, None)
                         continue
@@ -1711,14 +1724,14 @@ def main():
                     _sk[_k0] = _sv
             return {"qs": qs, "qe": qe, "q": _qlab(q0), "cur": 1 if cur else 0, "init": _pj, "lo": _lo, "tk": _pjt, "ep": _pje, "epd": _pjd, "dx": {k: v for k, v in _pjx.items() if v},
                     "rw": {k: v[:4] + [v[5]] for k, v in _rw6.items()}, "rwas": _rwas, "pl": _pl,
-                    "ld": _ld, "ldas": _ldas if _ld else "", "sk": _sk}
+                    "ld": _ld, "ldas": (((_rwd.get("leadq") or {}).get(_qlab(q0)) or {}).get("asof", "") if _lq else _ldas) if _ld else "", "sk": _sk}
 
         # 분기 보관 (Marc 2026-10-28): 26 4Q 부터 분기가 끝나면 그 분기 마지막 빌드 데이터를 그대로 보관한다.
         #   지난 data.json 의 pjq 중 이번 분기가 아닌 분기(≥ ARCH_FROM)는 그대로 이어 싣고, 다시 만들지 않는다(지라가 바뀌어도 그 분기 숫자는 고정).
         #   3Q 이전은 싣지 않는다(3Q 탭 없앰).
         _arch = {}
         for _qk, _pjo in (((_old_data() or {}).get("pjq")) or {}).items():
-            if _qk >= ARCH_FROM and _qk != _qlab(_cq) and isinstance(_pjo, dict) and _pjo.get("qs"):
+            if _qk >= ARCH_FROM and _qk != _qlab(_cq) and isinstance(_pjo, dict) and _pjo.get("qs") and not _pjo.get("nx") and _pjo.get("qs", "") < _cq.isoformat():
                 _pjo["cur"] = 0
                 _arch[_qk] = _pjo
         D["pjq"] = {}
@@ -1729,6 +1742,13 @@ def main():
                 D["pjq"][_qlab(_q0)] = _pj_build(_q0, _cur)
             except Exception as _e:
                 print("분기 프로젝트 %s 건너뜀:" % _qlab(_q0), type(_e).__name__)
+        if _nq in _rwq and _rwq[_nq]:
+            try:
+                _nxp = _pj_build(_nq, False)
+                _nxp["nx"] = 1
+                D["pjq"][_qlab(_nq)] = _nxp
+            except Exception as _e:
+                print("다음 분기 프로젝트 %s 건너뜀:" % _qlab(_nq), type(_e).__name__)
         D["pjq"].update(_arch)
         if _arch:
             print("보관 분기:", ", ".join(sorted(_arch)))
